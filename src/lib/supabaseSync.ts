@@ -195,9 +195,22 @@ export function normalizeStats(raw: unknown): DailyStat[] {
     const obj = raw as Record<string, unknown>;
     if (Array.isArray(obj.stats)) return normalizeStats(obj.stats);
     if (Array.isArray(obj.dailyStats)) return normalizeStats(obj.dailyStats);
-    for (const [date, value] of Object.entries(obj)) push(date, value);
+    for (const [date, value] of Object.entries(obj)) {
+      // Skip the theme color stored alongside the daily rows
+      // (stats: { themeHex, stats: [...] }).
+      if (date === 'themeHex' || date === 'theme_hex') continue;
+      push(date, value);
+    }
   }
   return out;
+}
+
+/** Read the theme hex color saved inside the cloud stats JSON (null if none). */
+export function themeHexFromStats(raw: unknown): string | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const v = obj.themeHex ?? obj.theme_hex;
+  return typeof v === 'string' && v.trim() !== '' ? v.trim() : null;
 }
 
 // ---------- Non-destructive merge rules ----------
@@ -331,6 +344,7 @@ export async function hydrateFromCloudFirst(profile: ProfileId): Promise<Hydrati
 
     const settings = await getSettings(profile);
     const remoteCsvUrl = (row?.sheets_csv_url || '').trim();
+    const statsThemeHex = themeHexFromStats(row?.stats);
     const learnedCards = Object.values(remoteReviews).filter((r) => (r.strength ?? 0) >= 5).length;
 
     await saveSettings(
@@ -339,7 +353,7 @@ export async function hydrateFromCloudFirst(profile: ProfileId): Promise<Hydrati
         xp: Math.max(settings.xp ?? 0, row?.xp ?? 0),
         streak: Math.max(settings.streak ?? 0, row?.streak ?? 0),
         lastStudyDate: row?.last_study_date || settings.lastStudyDate,
-        themeHex: row?.theme_hex || settings.themeHex || '',
+        themeHex: row?.theme_hex || statsThemeHex || settings.themeHex || '',
         // Adopt the cloud's sheet link whenever this device is still on a default.
         sheetsCsvUrl: isDefaultCsvUrl(settings.sheetsCsvUrl) && remoteCsvUrl ? remoteCsvUrl : settings.sheetsCsvUrl,
         lastCloudSyncAt: Date.now(),
@@ -486,7 +500,7 @@ export async function syncProgressWithSupabase(
         updatedAt: c.updatedAt,
       })),
     },
-    stats: mergedStats,
+    stats: { themeHex: themeHex || null, stats: mergedStats },
     xp,
     streak,
     last_study_date: lastStudyDate ?? null,

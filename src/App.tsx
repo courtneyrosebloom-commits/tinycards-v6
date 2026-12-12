@@ -34,6 +34,7 @@ import { filterToUnlockedTiers, computeTiers, cardTier, getTierScope } from '@/l
 import { getActiveProfile, setActiveProfile, PROFILES } from '@/lib/profile';
 import type { ProfileId } from '@/lib/profile';
 import { hydrateFromCloudFirst, syncProgressWithSupabase } from '@/lib/supabaseSync';
+import { triggerUnifiedSync } from '@/lib/unifiedSync';
 import { applyTheme, settingsThemeHex } from '@/lib/theme';
 
 type Tab = 'home' | 'packs' | 'stats' | 'settings';
@@ -52,6 +53,7 @@ export default function App() {
   const [editing, setEditing] = useState<Card | 'new' | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState(false);
   const [activeProfile, setActiveProfileState] = useState<ProfileId>(() => getActiveProfile());
   const [loaded, setLoaded] = useState(false);
   const [hydrated, setHydrated] = useState(false);
@@ -114,26 +116,24 @@ export default function App() {
 
   const doCloudSync = useCallback(
     async (silent: boolean, profile?: ProfileId) => {
-      if (cloudRunningRef.current) return null;
       const p = profile ?? activeProfileRef.current;
-      cloudRunningRef.current = true;
       setCloudSyncing(true);
       try {
-        const res = await syncProgressWithSupabase(p);
+        const res = await triggerUnifiedSync({
+          profile: p,
+          silent,
+          onStatus: (message, error) => {
+            if (message === null) {
+              setSyncMsg(null);
+              return;
+            }
+            setSyncError(Boolean(error));
+            setSyncMsg(message);
+          },
+        });
         await refresh(p);
-        if (res.skipped) {
-          if (!silent) setSyncMsg(res.reason || 'Cloud sync skipped — using local storage.');
-        } else if (!silent) {
-          setSyncMsg(`Cloud synced: ${res.cardsSynced} cards`);
-        } else if (res.pulledCsvUrl) {
-          setSyncMsg('Cloud synced — pulled your saved sheet link.');
-        }
         return res;
-      } catch (e) {
-        setSyncMsg(`Cloud sync failed: ${e instanceof Error ? e.message : 'unknown error'}`);
-        return null;
       } finally {
-        cloudRunningRef.current = false;
         setCloudSyncing(false);
       }
     },
@@ -162,19 +162,14 @@ export default function App() {
     void doCloudSync(true, activeProfile);
   }, [loaded, hydrated, online, activeProfile, doCloudSync]);
 
-  // Silent auto-sync when online (and immediately on a fresh device with 0 cards).
-  // IMPORTANT: only run after IndexedDB settings/cards have finished loading —
-  // `cards.length === 0` before loading would look exactly like a fresh device.
+  // Event-driven unified sync: on profile select / app open, on returning to
+  // the Decks home view, and on exiting or completing a study session (via the
+  // studying flag). Rapid triggers coalesce inside triggerUnifiedSync.
   useEffect(() => {
-    if (!loaded || !hydrated || !settings) return;
-    const sheetUrl = (settings.sheetsCsvUrl || DEFAULT_SHEETS_CSV_URL).trim();
-    if (!settings.autoSync || !sheetUrl || !online || syncing) return;
-    const isEmptyDevice = cards.length === 0;
-    const isStale = !settings.lastSyncAt || Date.now() - settings.lastSyncAt >= 5 * 60 * 1000;
-    if (!isEmptyDevice && !isStale) return;
-    doSync(true);
+    if (!loaded || !hydrated) return;
+    void doCloudSync(true, activeProfile);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, hydrated, online, settings?.autoSync, settings?.sheetsCsvUrl, settings?.lastSyncAt, cards.length]);
+  }, [activeProfile, tab === 'home', studying, loaded, hydrated]);
 
   const decks = useMemo<DeckInfo[]>(() => {
     const map = new Map<string, DeckInfo>();
@@ -219,32 +214,6 @@ export default function App() {
 
   // Default sessions practice only unlocked difficulty tiers; "Browse" still shows everything.
   const unlockedCards = useMemo(() => filterToUnlockedTiers(filteredCards), [filteredCards]);
-
-  async function doSync(silent: boolean) {
-    const profile = activeProfileRef.current;
-    const sheetUrl = (settings?.sheetsCsvUrl || DEFAULT_SHEETS_CSV_URL).trim();
-    if (!sheetUrl) {
-      if (!silent) setSyncMsg('Add a Google Sheets CSV URL in Settings first.');
-      return;
-    }
-    setSyncing(true);
-    if (!silent) setSyncMsg('Syncing...');
-    try {
-      const csv = await fetchCsv(sheetUrl);
-      const res = await syncFromCsv(csv, (m) => !silent && setSyncMsg(m), profile);
-      await refresh(profile);
-      setSyncMsg(
-        `Synced: ${res.added} new, ${res.updated} updated, ${res.imagesCached} images cached`
-      );
-      void doCloudSync(true, profile);
-    } catch (e) {
-      const message = e instanceof Error ? e.message : 'unknown error';
-      setSyncMsg(`Sync failed: ${message}`);
-    } finally {
-      setSyncing(false);
-      setTimeout(() => setSyncMsg(null), 8000);
-    }
-  }
 
   async function switchProfile(next: ProfileId) {
     if (next === activeProfileRef.current) {
@@ -489,23 +458,25 @@ export default function App() {
               )}
             </div>
 
-            {/* Sync */}
-            <button
-              onClick={() => doSync(false)}
-              disabled={syncing}
-              className="mt-3 w-full text-sm text-slate-500 flex items-center justify-center gap-1.5 py-2"
-            >
-              <RefreshCw size={14} className={syncing ? 'animate-spin' : ''} />
-              {syncing ? 'Syncing...' : syncMsg || 'Sync now'}
-            </button>
+            {/* Unified sync (cloud + sheet in one pass) */}
             <button
               onClick={() => void doCloudSync(false)}
-              disabled={cloudSyncing}
-              className="w-full text-sm text-slate-500 flex items-center justify-center gap-1.5 py-1"
+              disabled={cloudSyncing || syncing}
+              className="mt-3 w-full text-sm text-slate-500 flex items-center justify-center gap-1.5 py-2"
             >
-              <RefreshCw size={14} className={cloudSyncing ? 'animate-spin' : ''} />
-              {cloudSyncing ? 'Cloud syncing...' : `Cloud sync now (${activeProfile})`}
+              <RefreshCw size={14} className={cloudSyncing || syncing ? 'animate-spin' : ''} />
+              {cloudSyncing || syncing ? 'Syncing...' : `Sync (${activeProfile})`}
             </button>
+            {syncMsg && (
+              <p
+                className={`text-xs font-semibold text-center px-3 flex items-start justify-center gap-1.5 ${
+                  syncError ? 'text-rose-500' : 'text-emerald-600'
+                }`}
+                role="status"
+              >
+                {syncMsg}
+              </p>
+            )}
 
             {/* Deck list */}
             <h2 className="text-sm font-bold text-slate-500 uppercase tracking-wide mt-5 mb-2 px-1">Your decks</h2>
